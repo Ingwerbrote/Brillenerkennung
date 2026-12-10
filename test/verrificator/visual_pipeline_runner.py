@@ -42,7 +42,10 @@ from src.parameters import (
 from src.verificator.canny_overlay import overlay_canny_edges_on_original
 from src.verificator.pipeline_stages.edge_detection import detect_edges_canny
 from src.verificator.pipeline_stages.feature_extraction import extract_edge_features
-from src.verificator.pipeline_stages.hough_verification import verify_hough_features
+from src.verificator.pipeline_stages.hough_verification import (
+    HoughVerificationDetails,
+    verify_hough_features_detailed,
+)
 from src.verificator.pipeline_stages.preprocessing import (
     PreprocessingDebugData,
     preprocess_crop,
@@ -160,27 +163,45 @@ def _render_feature_overlay(base_bgr: np.ndarray, features: ExtractedFeatures) -
 
 def _render_hough_overlay(
         base_bgr: np.ndarray,
-        edge_map: np.ndarray,
         features: ExtractedFeatures,
-        hough_params: HoughVerificationParameters,
+        hough_details: HoughVerificationDetails,
         result: VerificationResult,
     ) -> Tuple[np.ndarray, int]:
-    """Zeichnet gefundene Hough-Linien, Ellipsen und das Verifikationsergebnis."""
-    canvas = _render_feature_overlay(base_bgr, features)
-    lines = cv2.HoughLinesP(
-        edge_map,
-        rho=1.0,
-        theta=np.pi / 180.0,
-        threshold=max(1, int(hough_params.hough_lines_threshold)),
-        minLineLength=max(1, int(hough_params.min_line_length)),
-        maxLineGap=max(0, int(hough_params.max_line_gap)),
-    )
-    line_count = 0
-    if lines is not None:
-        segments = lines.reshape(-1, 4)
-        line_count = len(segments)
-        for x1, y1, x2, y2 in segments:
-            cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)), (0, 200, 255), 2, cv2.LINE_AA)
+    """Zeichnet die verifizierten Gläserfassungen sowie gefilterte Struktur-Hough-Linien (Steg/Bügel)."""
+    if result.is_glasses and hough_details.verified_lenses:
+        canvas = base_bgr.copy()
+        for idx, ellipse in enumerate(hough_details.verified_lenses):
+            (cx, cy), (w, h), angle = ellipse
+            center = (int(round(cx)), int(round(cy)))
+            axes = (max(1, int(round(w / 2.0))), max(1, int(round(h / 2.0))))
+            is_reconstructed = idx in hough_details.reconstructed_indices
+            color = (255, 255, 0) if is_reconstructed else (0, 255, 0)
+            label = f"L{idx + 1} (Rek.)" if is_reconstructed else f"L{idx + 1}"
+            cv2.ellipse(canvas, center, axes, float(angle), 0, 360, color, 2, cv2.LINE_AA)
+            cv2.circle(canvas, center, 3, (0, 0, 255), -1)
+            cv2.putText(
+                canvas,
+                label,
+                (center[0] + 6, center[1] - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+        if len(hough_details.verified_lenses) == 2:
+            c0 = (int(round(hough_details.verified_lenses[0][0][0])), int(round(hough_details.verified_lenses[0][0][1])))
+            c1 = (int(round(hough_details.verified_lenses[1][0][0])), int(round(hough_details.verified_lenses[1][0][1])))
+            cv2.line(canvas, c0, c1, (255, 180, 0), 1, cv2.LINE_AA)
+    else:
+        canvas = _render_feature_overlay(base_bgr, features)
+
+    for x1, y1, x2, y2 in hough_details.structural_lines:
+        cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)), (0, 200, 255), 2, cv2.LINE_AA)
+    for x1, y1, x2, y2 in hough_details.bridge_lines:
+        cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 255), 2, cv2.LINE_AA)
+
+    line_count = len(hough_details.structural_lines)
 
     banner_color = (40, 160, 40) if result.is_glasses else (40, 40, 200)
     status_text = (
@@ -288,7 +309,7 @@ def _process_single_image(
     edge_features = extract_edge_features(
         edge_map, scale_factor, params.feature_extraction
     )
-    is_glasses, confidence_score, notes = verify_hough_features(
+    is_glasses, confidence_score, notes, hough_details = verify_hough_features_detailed(
         edge_map, edge_features, params.hough_verification
     )
     result = VerificationResult(
@@ -301,7 +322,7 @@ def _process_single_image(
 
     feature_overlay = _render_feature_overlay(prep_debug.resized_bgr, edge_features)
     hough_overlay, hough_line_count = _render_hough_overlay(
-        prep_debug.resized_bgr, edge_map, edge_features, params.hough_verification, result
+        prep_debug.resized_bgr, edge_features, hough_details, result
     )
     original_canny_overlay = overlay_canny_edges_on_original(crop_bgr, [result])
     summary_text = _format_output_summary(

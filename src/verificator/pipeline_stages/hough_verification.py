@@ -37,6 +37,15 @@ class _SymmetryEvaluation:
     center_distance: float
 
 
+@dataclass(frozen=True)
+class HoughVerificationDetails:
+    """Strukturierte Zusatzdaten der Verifikation (verifizierte Fassungen & Struktur-Linien)."""
+    verified_lenses: Tuple[NormalizedEllipse, ...]
+    reconstructed_indices: Tuple[int, ...]
+    bridge_lines: np.ndarray
+    structural_lines: np.ndarray
+
+
 def _prepare_binary_edge_map(edge_map: np.ndarray) -> np.ndarray:
     """Validiert das Kantenbild und normalisiert es auf ein binäres 8-Bit-Graubild."""
     if edge_map is None or edge_map.size == 0:
@@ -462,22 +471,165 @@ def _detect_hough_circle_ellipses(
     return recovered
 
 
+def _is_segment_on_ellipse_rim(
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        ellipses: Sequence[NormalizedEllipse],
+    ) -> bool:
+    """Prüft, ob ein Segment lediglich als Sehne/Tangente auf einem Linsenrand liegt."""
+    if not ellipses:
+        return False
+
+    xs = np.linspace(x1, x2, 11)
+    ys = np.linspace(y1, y2, 11)
+    for (cx, cy), (w, h), angle in ellipses:
+        rad = math.radians(angle)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        dx = xs - cx
+        dy = ys - cy
+        xr = dx * cos_a + dy * sin_a
+        yr = -dx * sin_a + dy * cos_a
+        semi_a = max(0.5 * w, 1.0)
+        semi_b = max(0.5 * h, 1.0)
+        radial_err = np.abs(np.sqrt((xr / semi_a) ** 2 + (yr / semi_b) ** 2) - 1.0)
+        if float(np.mean(radial_err <= 0.16)) >= 0.65:
+            return True
+    return False
+
+
+def _deduplicate_segments(segments: Sequence[Tuple[int, int, int, int]]) -> np.ndarray:
+    """Fasst nahezu kollineare, nah beieinanderliegende Segmente zu einem Repräsentanten zusammen."""
+    if not segments:
+        return np.empty((0, 4), dtype=np.int32)
+
+    ordered = sorted(
+        segments,
+        key=lambda s: math.hypot(s[2] - s[0], s[3] - s[1]),
+        reverse=True,
+    )
+    kept: List[Tuple[int, int, int, int]] = []
+    for x1, y1, x2, y2 in ordered:
+        mx = 0.5 * (x1 + x2)
+        my = 0.5 * (y1 + y2)
+        ang = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180.0
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        is_dup = False
+        for kx1, ky1, kx2, ky2 in kept:
+            kmx = 0.5 * (kx1 + kx2)
+            kmy = 0.5 * (ky1 + ky2)
+            kang = math.degrees(math.atan2(ky2 - ky1, kx2 - kx1)) % 180.0
+            klen = math.hypot(kx2 - kx1, ky2 - ky1)
+            if (
+                _circular_angle_diff_deg(ang, kang) <= 10.0
+                and math.hypot(mx - kmx, my - kmy) <= 0.35 * max(seg_len, klen, 10.0)
+            ):
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append((x1, y1, x2, y2))
+
+    return np.asarray(kept, dtype=np.int32)
+
+
 def _extract_hough_segments(
         binary_edges: np.ndarray,
         params: HoughVerificationParameters,
+        ellipses: Optional[Sequence[NormalizedEllipse]] = None,
     ) -> np.ndarray:
-    """Führt cv2.HoughLinesP aus und gibt Segmente als (N, 4)-Array zurück."""
+    """
+    Führt cv2.HoughLinesP aus, filtert auf echte gerade Struktursegmente
+    (hoher gerader Kantensupport, keine gebogenen Linsenrand-Sehnen) und dedupliziert.
+    """
+    img_h, img_w = binary_edges.shape[:2]
+    min_len = max(14, min(int(params.min_line_length), 20))
+    max_gap = min(int(params.max_line_gap), 5)
+
     lines = cv2.HoughLinesP(
         binary_edges,
         rho=1.0,
         theta=np.pi / 180.0,
-        threshold=max(1, int(params.hough_lines_threshold)),
-        minLineLength=max(1, int(params.min_line_length)),
-        maxLineGap=max(0, int(params.max_line_gap)),
+        threshold=max(1, min(int(params.hough_lines_threshold), 24)),
+        minLineLength=min_len,
+        maxLineGap=max(0, max_gap),
     )
     if lines is None or len(lines) == 0:
         return np.empty((0, 4), dtype=np.int32)
-    return lines.reshape(-1, 4)
+
+    dilated = cv2.dilate(binary_edges, np.ones((3, 3), dtype=np.uint8))
+    valid_segments: List[Tuple[int, int, int, int]] = []
+
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        if seg_len < min_len:
+            continue
+        num_samples = max(10, int(seg_len))
+        xs = np.clip(np.round(np.linspace(x1, x2, num_samples)).astype(np.int32), 0, img_w - 1)
+        ys = np.clip(np.round(np.linspace(y1, y2, num_samples)).astype(np.int32), 0, img_h - 1)
+        straight_hit = float(np.mean(dilated[ys, xs] > 0))
+        if straight_hit < 0.72:
+            continue
+        if ellipses and _is_segment_on_ellipse_rim(x1, y1, x2, y2, ellipses):
+            continue
+        valid_segments.append((int(x1), int(y1), int(x2), int(y2)))
+
+    return _deduplicate_segments(valid_segments)
+
+
+def _classify_segments_for_pair(
+        segments: np.ndarray,
+        ellipse_a: NormalizedEllipse,
+        ellipse_b: NormalizedEllipse,
+        center_distance: float,
+        params: HoughVerificationParameters,
+    ) -> Tuple[float, int, np.ndarray, np.ndarray]:
+    """Klassifiziert und bewertet echte Struktur-Linien (Steg, Rahmen, Bügel) für ein Linsenpaar."""
+    line_count = len(segments)
+    empty_segs = np.empty((0, 4), dtype=np.int32)
+    if line_count == 0:
+        return 0.0, 0, empty_segs, empty_segs
+
+    (cx_a, cy_a), _, _ = ellipse_a
+    (cx_b, cy_b), _, _ = ellipse_b
+
+    pair_mid_x = 0.5 * (cx_a + cx_b)
+    pair_mid_y = 0.5 * (cy_a + cy_b)
+    pair_angle = math.degrees(math.atan2(cy_b - cy_a, cx_b - cx_a))
+
+    bridge_list: List[Tuple[int, int, int, int]] = []
+    structural_list: List[Tuple[int, int, int, int]] = []
+    aligned_frame_hits = 0
+    temple_hits = 0
+
+    for x1, y1, x2, y2 in segments:
+        seg_mid_x = 0.5 * (x1 + x2)
+        seg_mid_y = 0.5 * (y1 + y2)
+        seg_angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
+        angle_diff = _circular_angle_diff_deg(seg_angle, pair_angle)
+
+        dist_to_bridge = math.hypot(seg_mid_x - pair_mid_x, seg_mid_y - pair_mid_y)
+        if dist_to_bridge <= 0.75 * center_distance and angle_diff <= max(28.0, params.max_orientation_diff):
+            bridge_list.append((int(x1), int(y1), int(x2), int(y2)))
+            structural_list.append((int(x1), int(y1), int(x2), int(y2)))
+        elif angle_diff <= max(20.0, params.max_orientation_diff):
+            aligned_frame_hits += 1
+            structural_list.append((int(x1), int(y1), int(x2), int(y2)))
+        elif dist_to_bridge >= 0.45 * center_distance and angle_diff >= 35.0:
+            temple_hits += 1
+            structural_list.append((int(x1), int(y1), int(x2), int(y2)))
+
+    bridge_hits = len(bridge_list)
+    base_presence = min(1.0, line_count / 3.0) * 0.25
+    bridge_score = 0.45 if bridge_hits >= 1 else 0.0
+    frame_score = 0.15 if aligned_frame_hits >= 1 else 0.0
+    temple_score = 0.15 if temple_hits >= 1 else 0.0
+
+    hough_score = min(1.0, base_presence + bridge_score + frame_score + temple_score)
+    bridge_arr = np.asarray(bridge_list, dtype=np.int32) if bridge_list else empty_segs
+    structural_arr = np.asarray(structural_list, dtype=np.int32) if structural_list else empty_segs
+    return float(hough_score), bridge_hits, bridge_arr, structural_arr
 
 
 def _score_segments_for_pair(
@@ -488,43 +640,14 @@ def _score_segments_for_pair(
         params: HoughVerificationParameters,
     ) -> Tuple[float, int, int]:
     """Bewertet Hough-Linien relativ zu einem gegebenen Linsenpaar (Steg, Rahmen, Bügel)."""
-    line_count = len(segments)
-    if line_count == 0:
-        return 0.0, 0, 0
-
-    (cx_a, cy_a), _, _ = ellipse_a
-    (cx_b, cy_b), _, _ = ellipse_b
-
-    pair_mid_x = 0.5 * (cx_a + cx_b)
-    pair_mid_y = 0.5 * (cy_a + cy_b)
-    pair_angle = math.degrees(math.atan2(cy_b - cy_a, cx_b - cx_a))
-
-    bridge_hits = 0
-    aligned_frame_hits = 0
-    temple_hits = 0
-
-    for x1, y1, x2, y2 in segments:
-        seg_mid_x = 0.5 * (x1 + x2)
-        seg_mid_y = 0.5 * (y1 + y2)
-        seg_angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
-        angle_diff = _circular_angle_diff_deg(seg_angle, pair_angle)
-
-        # Linie im Stegbereich zwischen beiden Linsen, ungefähr entlang der Brillenachse
-        dist_to_bridge = math.hypot(seg_mid_x - pair_mid_x, seg_mid_y - pair_mid_y)
-        if dist_to_bridge <= 0.75 * center_distance and angle_diff <= max(25.0, params.max_orientation_diff):
-            bridge_hits += 1
-        elif angle_diff <= max(20.0, params.max_orientation_diff):
-            aligned_frame_hits += 1
-        elif dist_to_bridge >= 0.45 * center_distance and angle_diff >= 35.0:
-            temple_hits += 1
-
-    base_presence = min(1.0, line_count / 4.0) * 0.25
-    bridge_score = 0.45 if bridge_hits >= 1 else 0.0
-    frame_score = 0.15 if aligned_frame_hits >= 1 else 0.0
-    temple_score = 0.15 if temple_hits >= 1 else 0.0
-
-    hough_score = min(1.0, base_presence + bridge_score + frame_score + temple_score)
-    return float(hough_score), bridge_hits, line_count
+    hough_score, bridge_hits, _, _ = _classify_segments_for_pair(
+        segments=segments,
+        ellipse_a=ellipse_a,
+        ellipse_b=ellipse_b,
+        center_distance=center_distance,
+        params=params,
+    )
+    return hough_score, bridge_hits, len(segments)
 
 
 def _dominant_hough_orientations(segments: np.ndarray, top_k: int = 2) -> List[float]:
@@ -675,11 +798,13 @@ def _evaluate_symmetry_recovery(
 
                             tilt_score = 1.0 - min(1.0, fan_offset / max(max_tilt, 1.0))
                             scale_factor_bonus = 1.0 if abs(scale - 1.0) < 1e-3 else 0.93
+                            # Vollständige Ankerlinsen (moderate Exzentrizität & Größe) gegenüber schmalen Teil-Sicheln bevorzugen
+                            anchor_shape_bonus = 1.0 if (aspect <= 2.2 and avg_diam >= 0.22 * max_img_dim) else 0.88
                             pair_sym_score = (
                                 0.42 * anchor_support
                                 + 0.43 * mirror_support
                                 + 0.15 * tilt_score
-                            ) * scale_factor_bonus
+                            ) * scale_factor_bonus * anchor_shape_bonus
                             combined = float(np.clip(0.65 * pair_sym_score + 0.35 * hough_score, 0.0, 1.0))
 
                             if best_sym is None or combined > best_sym.score:
@@ -695,25 +820,14 @@ def _evaluate_symmetry_recovery(
     return best_sym
 
 
-def verify_hough_features(
+def verify_hough_features_detailed(
         edge_map: np.ndarray,
         edge_features: ExtractedFeatures,
         params: HoughVerificationParameters
-    ) -> tuple[bool, float, str]:
+    ) -> tuple[bool, float, str, HoughVerificationDetails]:
     """
-    Kombiniert Kantenmerkmale und Hough-Transformationen, um verdeckte Teile zu überbrücken
-    und die Einzelteile zu einer plausiblen Brillen-Gesamtform zusammenzufügen.
-
-    Args:
-        edge_map (np.ndarray): Das binäre Kantenbild.
-        edge_features (ExtractedFeatures): Die extrahierten Kantenmerkmale.
-        params (HoughVerificationParameters): Die Parameter für die Hough-Verifikation.
-
-    Returns:
-        Tuple[bool, float, str]: Ein Tupel bestehend aus:
-            - bool: True, wenn der Score den Schwellwert erreicht.
-            - float: Die Verifikationsbewertung.
-            - str: Eine Beschreibung des Verifikationsergebnisses.
+    Wie verify_hough_features, liefert jedoch zusätzlich die verifizierten Gläserfassungen
+    sowie die gefilterten strukturellen Hough-Linien (Steg, Rahmen, Bügel) zurück.
     """
     if edge_features is None:
         raise ValueError("edge_features darf nicht None sein.")
@@ -759,8 +873,9 @@ def verify_hough_features(
         max_fit_error=max_fit_error,
     )
 
-    segments = _extract_hough_segments(binary_edges, params)
+    segments = _extract_hough_segments(binary_edges, params, ellipses=ellipses)
     line_count = len(segments)
+    empty_segs = np.empty((0, 4), dtype=np.int32)
 
     best_pair = _evaluate_ellipse_pair(
         ellipses=ellipses,
@@ -773,8 +888,10 @@ def verify_hough_features(
 
     best_pair_score = 0.0
     best_pair_hough = 0.0
+    best_pair_bridge = empty_segs
+    best_pair_struct = empty_segs
     if best_pair is not None:
-        best_pair_hough, _, _ = _score_segments_for_pair(
+        best_pair_hough, _, best_pair_bridge, best_pair_struct = _classify_segments_for_pair(
             segments=segments,
             ellipse_a=ellipses[best_pair.idx_a],
             ellipse_b=ellipses[best_pair.idx_b],
@@ -801,12 +918,26 @@ def verify_hough_features(
         is_glasses = confidence_score >= threshold
         status = "Brille verifiziert" if is_glasses else "Keine Brille"
         extra_note = ", HoughCircles ergänzt" if used_hough_circles else ""
+        anchor_el = ellipses[sym_eval.anchor_idx]
+        _, _, sym_bridge, sym_struct = _classify_segments_for_pair(
+            segments=segments,
+            ellipse_a=anchor_el,
+            ellipse_b=sym_eval.mirrored_ellipse,
+            center_distance=sym_eval.center_distance,
+            params=params,
+        )
         notes = (
             f"{status} (Score: {confidence_score:.2f}, Schwelle: {threshold:.2f}; "
             f"Symmetrie-Rekonstruktion aktiv: Anker-Support={sym_eval.anchor_support:.2f}, "
-            f"Spiegel-Support={sym_eval.mirror_support:.2f}, Hough-Linien: {line_count}{extra_note})."
+            f"Spiegel-Support={sym_eval.mirror_support:.2f}, Struktur-Linien: {len(sym_struct)}{extra_note})."
         )
-        return is_glasses, confidence_score, notes
+        details = HoughVerificationDetails(
+            verified_lenses=(anchor_el, sym_eval.mirrored_ellipse) if is_glasses else (),
+            reconstructed_indices=(1,) if is_glasses else (),
+            bridge_lines=sym_bridge,
+            structural_lines=sym_struct,
+        )
+        return is_glasses, confidence_score, notes, details
 
     if best_pair is not None:
         is_glasses = best_pair_score >= threshold
@@ -815,9 +946,15 @@ def verify_hough_features(
         notes = (
             f"{status} (Score: {best_pair_score:.2f}, Schwelle: {threshold:.2f}; "
             f"Paar-Score: {best_pair.score:.2f}, Größenverhältnis: {best_pair.size_ratio:.2f}, "
-            f"Winkeldiff: {best_pair.orientation_diff:.1f}°, Hough-Linien: {line_count}{extra_note})."
+            f"Winkeldiff: {best_pair.orientation_diff:.1f}°, Struktur-Linien: {len(best_pair_struct)}{extra_note})."
         )
-        return is_glasses, best_pair_score, notes
+        details = HoughVerificationDetails(
+            verified_lenses=(ellipses[best_pair.idx_a], ellipses[best_pair.idx_b]) if is_glasses else (),
+            reconstructed_indices=(),
+            bridge_lines=best_pair_bridge,
+            structural_lines=best_pair_struct,
+        )
+        return is_glasses, best_pair_score, notes, details
 
     if len(ellipses) == 1:
         fallback_hough = min(0.65, 0.25 + 0.1 * min(line_count, 4)) if line_count > 0 else 0.0
@@ -826,9 +963,15 @@ def verify_hough_features(
         notes = (
             f"{'Brille verifiziert' if is_glasses else 'Keine Brille'} "
             f"(Score: {confidence_score:.2f}, Schwelle: {threshold:.2f}; "
-            f"nur 1 Linsenkandidat gefunden, Hough-Linien: {line_count})."
+            f"nur 1 Linsenkandidat gefunden, Struktur-Linien: {line_count})."
         )
-        return is_glasses, confidence_score, notes
+        details = HoughVerificationDetails(
+            verified_lenses=(),
+            reconstructed_indices=(),
+            bridge_lines=empty_segs,
+            structural_lines=segments,
+        )
+        return is_glasses, confidence_score, notes, details
 
     if line_count > 0:
         fallback_hough = min(0.3, 0.05 * line_count)
@@ -837,11 +980,64 @@ def verify_hough_features(
         notes = (
             f"{'Brille verifiziert' if is_glasses else 'Keine Brille'} "
             f"(Score: {confidence_score:.2f}, Schwelle: {threshold:.2f}; "
-            f"kein Linsenpaar, nur {line_count} Hough-Linien erkannt)."
+            f"kein Linsenpaar, nur {line_count} Struktur-Linien erkannt)."
         )
-        return is_glasses, confidence_score, notes
+        details = HoughVerificationDetails(
+            verified_lenses=(),
+            reconstructed_indices=(),
+            bridge_lines=empty_segs,
+            structural_lines=segments,
+        )
+        return is_glasses, confidence_score, notes, details
 
-    return False, 0.0, "Keine ausreichenden Kontur- oder Hough-Merkmale erkannt."
+    if len(ellipses) >= 2:
+        notes = (
+            f"Keine Brille (Score: 0.00, Schwelle: {threshold:.2f}; "
+            f"kein geometrisch plausibles Linsenpaar unter {len(ellipses)} Kandidaten, "
+            f"Struktur-Linien: {line_count})."
+        )
+        return False, 0.0, notes, HoughVerificationDetails(
+            verified_lenses=(),
+            reconstructed_indices=(),
+            bridge_lines=empty_segs,
+            structural_lines=segments,
+        )
+
+    empty_details = HoughVerificationDetails(
+        verified_lenses=(),
+        reconstructed_indices=(),
+        bridge_lines=empty_segs,
+        structural_lines=empty_segs,
+    )
+    return False, 0.0, "Keine ausreichenden Kontur- oder Hough-Merkmale erkannt.", empty_details
+
+
+def verify_hough_features(
+        edge_map: np.ndarray,
+        edge_features: ExtractedFeatures,
+        params: HoughVerificationParameters
+    ) -> tuple[bool, float, str]:
+    """
+    Kombiniert Kantenmerkmale und Hough-Transformationen, um verdeckte Teile zu überbrücken
+    und die Einzelteile zu einer plausiblen Brillen-Gesamtform zusammenzufügen.
+
+    Args:
+        edge_map (np.ndarray): Das binäre Kantenbild.
+        edge_features (ExtractedFeatures): Die extrahierten Kantenmerkmale.
+        params (HoughVerificationParameters): Die Parameter für die Hough-Verifikation.
+
+    Returns:
+        Tuple[bool, float, str]: Ein Tupel bestehend aus:
+            - bool: True, wenn der Score den Schwellwert erreicht.
+            - float: Die Verifikationsbewertung.
+            - str: Eine Beschreibung des Verifikationsergebnisses.
+    """
+    is_glasses, confidence_score, notes, _ = verify_hough_features_detailed(
+        edge_map=edge_map,
+        edge_features=edge_features,
+        params=params,
+    )
+    return is_glasses, confidence_score, notes
 
 
 # Alias für Abwärtskompatibilität mit verificator.py
